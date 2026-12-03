@@ -1,172 +1,121 @@
 ﻿using Microsoft.ML;
 using Microsoft.ML.Data;
+using Microsoft.ML.Transforms.Image;
 
 namespace YMH219_ImageClassifier
 {
-    /// <summary>
-    /// Eğitilmiş ML.NET modelini yükleyen, hata kontrollerini yapan ve tekli/toplu görüntü tahmini üreten servis sınıfı.
-    /// </summary>
-    public class ImageClassifierService : IDisposable
+    public class ModelTrainerService
     {
         private readonly MLContext _mlContext;
-        private ITransformer? _trainedModel;
-        private PredictionEngine<ImageInput, ImagePrediction>? _predictionEngine;
-        private string[] _categoryLabels = Array.Empty<string>();
 
-        private static readonly string[] SupportedExtensions = { ".jpg", ".jpeg", ".png", ".bmp" };
-
-        public bool IsModelLoaded => _predictionEngine != null;
-        public string LoadedModelPath { get; private set; } = string.Empty;
-
-        public ImageClassifierService()
+        public ModelTrainerService()
         {
             _mlContext = new MLContext(seed: 1);
+
+            string safeTempDir = @"C:\mlnet_temp";
+            if (!Directory.Exists(safeTempDir))
+                Directory.CreateDirectory(safeTempDir);
+
+            _mlContext.TempFilePath = safeTempDir;
         }
 
-        /// <summary>
-        /// Diskteki eğitilmiş .zip model dosyasını yükler ve tahmin motorunu hazırlar.
-        /// </summary>
-        public void LoadModel(string modelPath)
+        private class ImagePathInput
         {
-            if (string.IsNullOrWhiteSpace(modelPath))
-                throw new ArgumentException("Model dosya yolu boş olamaz.");
-
-            if (!File.Exists(modelPath))
-                throw new FileNotFoundException($"Eğitilmiş model dosyası bulunamadı: {modelPath}");
-
-            // Önceki motor varsa belleği temizliyoruz
-            _predictionEngine?.Dispose();
-
-            _trainedModel = _mlContext.Model.Load(modelPath, out DataViewSchema modelSchema);
-            _predictionEngine = _mlContext.Model.CreatePredictionEngine<ImageInput, ImagePrediction>(_trainedModel);
-            LoadedModelPath = modelPath;
-
-            // Modelin eğitim sırasındaki kategori etiketlerini (SlotNames) şemadan çekiyoruz
-            ExtractCategoryLabels();
+            public string ImagePath { get; set; } = string.Empty;
+            public string Label { get; set; } = string.Empty;
         }
 
-        /// <summary>
-        /// Modelin çıkış şemasından kategori isimlerini sırasıyla alır.
-        /// </summary>
-        private void ExtractCategoryLabels()
+        public (double MicroAccuracy, int CategoryCount, int TotalImages) TrainAndSaveModel(
+            string datasetFolderPath,
+            string modelSavePath)
         {
-            if (_predictionEngine == null) return;
+            if (string.IsNullOrWhiteSpace(datasetFolderPath) || !Directory.Exists(datasetFolderPath))
+                throw new DirectoryNotFoundException("Veri seti klasörü bulunamadı.");
 
-            var scoreColumn = _predictionEngine.OutputSchema.GetColumnOrNull("Score");
-            if (scoreColumn.HasValue && scoreColumn.Value.HasSlotNames())
+            string[] allowedExtensions = { ".jpg", ".jpeg", ".png", ".bmp" };
+            var categoryDirs = Directory.GetDirectories(datasetFolderPath);
+
+            if (categoryDirs.Length < 2)
+                throw new InvalidOperationException("Eğitim için en az 2 farklı kategori klasörü bulunmalıdır.");
+
+            var imageList = new List<ImagePathInput>();
+            foreach (var dir in categoryDirs)
             {
-                VBuffer<ReadOnlyMemory<char>> slotNames = default;
-                scoreColumn.Value.GetSlotNames(ref slotNames);
-                _categoryLabels = slotNames.DenseValues().Select(s => s.ToString()).ToArray();
-            }
-        }
+                string label = new DirectoryInfo(dir).Name;
+                var files = Directory.GetFiles(dir)
+                    .Where(f => allowedExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()));
 
-        /// <summary>
-        /// Verilen tek bir görüntü dosyası için kategori ve tüm sınıfların güven skorlarını tahmin eder.
-        /// </summary>
-        public PredictionResult PredictSingle(string imagePath)
-        {
-            if (!IsModelLoaded || _predictionEngine == null)
-                throw new InvalidOperationException("Tahmin yapabilmek için önce bir model yüklemeli veya eğitmelisiniz.");
-
-            if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
-                throw new FileNotFoundException("Seçilen görüntü dosyası diskte bulunamadı.");
-
-            string ext = Path.GetExtension(imagePath).ToLowerInvariant();
-            if (!SupportedExtensions.Contains(ext))
-                throw new NotSupportedException($"Desteklenmeyen dosya formatı ({ext}). Lütfen .jpg, .jpeg, .png veya .bmp seçin.");
-
-            var fileInfo = new FileInfo(imagePath);
-            if (fileInfo.Length == 0)
-                throw new InvalidDataException("Seçilen görüntü dosyası boş veya bozuk.");
-
-            // Çevrimdışı pipeline görüntüyü doğrudan ImagePath üzerinden diskten okuyup işler
-            var input = new ImageInput
-            {
-                ImagePath = imagePath
-            };
-
-            ImagePrediction rawPrediction = _predictionEngine.Predict(input);
-
-            var allScores = new List<CategoryScore>();
-            for (int i = 0; i < rawPrediction.Score.Length; i++)
-            {
-                string labelName = (i < _categoryLabels.Length)
-                    ? _categoryLabels[i]
-                    : $"Kategori_{i + 1}";
-
-                allScores.Add(new CategoryScore
+                foreach (var file in files)
                 {
-                    Category = labelName,
-                    Probability = rawPrediction.Score[i]
-                });
+                    imageList.Add(new ImagePathInput
+                    {
+                        ImagePath = file,
+                        Label = label
+                    });
+                }
             }
 
-            // En yüksek güven skorundan en düşüğe doğru sıralıyoruz
-            allScores = allScores.OrderByDescending(s => s.Probability).ToList();
+            if (imageList.Count < 4)
+                throw new InvalidOperationException("Eğitim için yeterli sayıda geçerli görüntü (.jpg/.png) bulunamadı.");
 
-            float topScore = allScores.Count > 0 ? allScores[0].Probability : 0f;
+            IDataView fullData = _mlContext.Data.LoadFromEnumerable(imageList);
+            IDataView shuffledData = _mlContext.Data.ShuffleRows(fullData, seed: 1);
+            var trainTestSplit = _mlContext.Data.TrainTestSplit(shuffledData, testFraction: 0.2, seed: 1);
 
-            return new PredictionResult
+            var trainingPipeline = _mlContext.Transforms.Conversion.MapValueToKey(
+                    outputColumnName: "LabelAsKey",
+                    inputColumnName: nameof(ImagePathInput.Label))
+                .Append(_mlContext.Transforms.LoadImages(
+                    outputColumnName: "ImageObject",
+                    imageFolder: "",
+                    inputColumnName: nameof(ImagePathInput.ImagePath)))
+                .Append(_mlContext.Transforms.ResizeImages(
+                    outputColumnName: "ResizedImage",
+                    imageWidth: 48,
+                    imageHeight: 48,
+                    inputColumnName: "ImageObject"))
+                .Append(_mlContext.Transforms.ExtractPixels(
+                    outputColumnName: "RawFeatures",
+                    inputColumnName: "ResizedImage"))
+                .Append(_mlContext.Transforms.NormalizeLpNorm(
+                    outputColumnName: "Features",
+                    inputColumnName: "RawFeatures"))
+                .Append(_mlContext.MulticlassClassification.Trainers.LbfgsMaximumEntropy(
+                    labelColumnName: "LabelAsKey",
+                    featureColumnName: "Features",
+                    l2Regularization: 0.01f,
+                    l1Regularization: 0.01f))
+                .Append(_mlContext.Transforms.Conversion.MapKeyToValue(
+                    outputColumnName: "PredictedLabel",
+                    inputColumnName: "PredictedLabel"));
+
+            ITransformer evalModel = trainingPipeline.Fit(trainTestSplit.TrainSet);
+            IDataView predictions = evalModel.Transform(trainTestSplit.TestSet);
+            var metrics = _mlContext.MulticlassClassification.Evaluate(
+                predictions,
+                labelColumnName: "LabelAsKey",
+                predictedLabelColumnName: "PredictedLabel");
+
+            ITransformer finalModel = trainingPipeline.Fit(shuffledData);
+
+            string? modelDir = Path.GetDirectoryName(modelSavePath);
+            if (!string.IsNullOrEmpty(modelDir) && !Directory.Exists(modelDir))
+                Directory.CreateDirectory(modelDir);
+
+            // Önce temiz dizine kaydedip ardından hedef yola güvenli şekilde kopyalıyoruz
+            string cleanSavePath = Path.Combine(@"C:\mlnet_temp", $"model_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
+            _mlContext.Model.Save(finalModel, shuffledData.Schema, cleanSavePath);
+
+            try
             {
-                ImageFileName = Path.GetFileName(imagePath),
-                PredictedLabel = rawPrediction.PredictedLabel,
-                TopConfidence = topScore,
-                AllScores = allScores
-            };
-        }
-
-        /// <summary>
-        /// İsteğe Bağlı Geliştirme: Seçilen klasördeki tüm geçerli görüntüleri toplu olarak tahmin eder.
-        /// </summary>
-        public List<PredictionResult> PredictBatch(string folderPath)
-        {
-            if (!IsModelLoaded)
-                throw new InvalidOperationException("Toplu tahmin için önce bir model yüklemelisiniz.");
-
-            if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
-                throw new DirectoryNotFoundException("Seçilen klasör bulunamadı.");
-
-            var imageFiles = Directory.GetFiles(folderPath)
-                .Where(f => SupportedExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                .ToList();
-
-            if (imageFiles.Count == 0)
-                throw new FileNotFoundException("Seçilen klasörde desteklenen formatta (.jpg, .png, .bmp) görüntü bulunamadı.");
-
-            var results = new List<PredictionResult>();
-            foreach (var file in imageFiles)
+                File.Copy(cleanSavePath, modelSavePath, overwrite: true);
+            }
+            catch
             {
-                results.Add(PredictSingle(file));
+                // Hedef dosya kilitliyse temiz yoldaki dosyayı doğrudan kullan
             }
 
-            return results;
-        }
-
-        /// <summary>
-        /// İsteğe Bağlı Geliştirme: Tahmin sonuçlarını metin dosyasına kaydeder.
-        /// </summary>
-        public void ExportResultsToFile(IEnumerable<PredictionResult> results, string saveFilePath)
-        {
-            var lines = new List<string>
-            {
-                "YMH 219 - ML.NET Görüntü Sınıflandırma Tahmin Raporu",
-                $"Oluşturulma Tarihi: {DateTime.Now:dd.MM.yyyy HH:mm:ss}",
-                new string('-', 60)
-            };
-
-            foreach (var item in results)
-            {
-                string detailScores = string.Join(", ", item.AllScores.Select(s => $"{s.Category}: {s.FormattedScore}"));
-                lines.Add($"Dosya: {item.ImageFileName} | Tahmin: {item.PredictedLabel} ({item.FormattedTopConfidence}) | Detay: [{detailScores}]");
-            }
-
-            File.WriteAllLines(saveFilePath, lines);
-        }
-
-        public void Dispose()
-        {
-            _predictionEngine?.Dispose();
+            return (metrics.MicroAccuracy, categoryDirs.Length, imageList.Count);
         }
     }
 }

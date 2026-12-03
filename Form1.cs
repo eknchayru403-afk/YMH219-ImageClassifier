@@ -4,7 +4,7 @@ namespace YMH219_ImageClassifier
     {
         private readonly ImageClassifierService _classifierService;
         private readonly ModelTrainerService _trainerService;
-        private readonly string _defaultModelPath;
+        private readonly string _modelsFolder;
         private string _selectedImagePath = string.Empty;
         private readonly List<PredictionResult> _recordedResults = new List<PredictionResult>();
 
@@ -13,9 +13,7 @@ namespace YMH219_ImageClassifier
             InitializeComponent();
             _classifierService = new ImageClassifierService();
             _trainerService = new ModelTrainerService();
-
-            // Model dosyasını uygulamanın çalıştığı klasörde ve proje kök dizininde arıyoruz
-            _defaultModelPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "trained_model.zip");
+            _modelsFolder = AppDomain.CurrentDomain.BaseDirectory;
         }
 
         private void Form1_Load(object sender, EventArgs e)
@@ -36,24 +34,15 @@ namespace YMH219_ImageClassifier
             dgvTopluSonuclar.Columns.Add("Confidence", "Güven");
         }
 
-        /// <summary>
-        /// Uygulama açıldığında mevcut bir trained_model.zip varsa otomatik yükler.
-        /// </summary>
         private void TryAutoLoadModel()
         {
             try
             {
-                string rootModelPath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\..\trained_model.zip"));
-
-                if (File.Exists(_defaultModelPath))
-                {
-                    _classifierService.LoadModel(_defaultModelPath);
-                    UpdateModelStatus(true, "trained_model.zip (Otomatik yüklendi)");
-                }
-                else if (File.Exists(rootModelPath))
+                string rootModelPath = Path.GetFullPath(Path.Combine(_modelsFolder, @"..\..\..\trained_model.zip"));
+                if (File.Exists(rootModelPath))
                 {
                     _classifierService.LoadModel(rootModelPath);
-                    UpdateModelStatus(true, "trained_model.zip (Proje dizininden yüklendi)");
+                    UpdateModelStatus(true, "trained_model.zip (Hazır model yüklendi)");
                 }
             }
             catch (Exception ex)
@@ -88,25 +77,27 @@ namespace YMH219_ImageClassifier
                 return;
 
             string datasetPath = folderDialog.SelectedPath;
-            string rootSavePath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\..\trained_model.zip"));
+            string uniqueModelPath = Path.Combine(_modelsFolder, $"model_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
+            string rootSavePath = Path.GetFullPath(Path.Combine(_modelsFolder, @"..\..\..\trained_model.zip"));
 
             try
             {
                 SetControlsEnabled(false);
-                lblDurumCubugu.Text = "Model eğitiliyor, lütfen bekleyin (Veri boyutuna göre 1-3 dakika sürebilir)...";
+                lblDurumCubugu.Text = "Model eğitiliyor, lütfen bekleyin...";
                 lblModelDurum.Text = "Durum: Model eğitimi devam ediyor...";
                 lblModelDurum.ForeColor = Color.DarkOrange;
 
-                // Arayüzün donmaması için eğitimi arka plan iş parçacığında (Task.Run) çalıştırıyoruz
-                var result = await Task.Run(() => _trainerService.TrainAndSaveModel(datasetPath, _defaultModelPath));
+                var result = await Task.Run(() => _trainerService.TrainAndSaveModel(datasetPath, uniqueModelPath));
 
-                // Hem bin klasörüne hem de GitHub'a eklenebilmesi için proje kök dizinine kopyalıyoruz
-                if (Directory.Exists(Path.GetDirectoryName(rootSavePath)))
+                _classifierService.LoadModel(uniqueModelPath);
+
+                try
                 {
-                    File.Copy(_defaultModelPath, rootSavePath, overwrite: true);
+                    if (Directory.Exists(Path.GetDirectoryName(rootSavePath)))
+                        File.Copy(uniqueModelPath, rootSavePath, overwrite: true);
                 }
+                catch { }
 
-                _classifierService.LoadModel(_defaultModelPath);
                 UpdateModelStatus(true, $"Eğitildi ({result.CategoryCount} kategori, {result.TotalImages} görsel)");
                 lblDurumCubugu.Text = $"Eğitim tamamlandı! Doğrulama Başarısı: %{result.MicroAccuracy * 100:F2}";
 
@@ -170,7 +161,6 @@ namespace YMH219_ImageClassifier
                 if (!File.Exists(openFileDialog.FileName))
                     throw new FileNotFoundException("Seçilen dosya bulunamadı.");
 
-                // Dosya kilidini önlemek için görüntüyü bellek akışı (MemoryStream) üzerinden PictureBox'a yüklüyoruz
                 byte[] bytes = File.ReadAllBytes(openFileDialog.FileName);
                 using var ms = new MemoryStream(bytes);
                 pbGorsel.Image?.Dispose();
@@ -217,7 +207,6 @@ namespace YMH219_ImageClassifier
                     dgvSkorlar.Rows.Add(score.Category, score.FormattedScore);
                 }
 
-                // Raporlama listesine ve toplu sonuç tablosuna da ekliyoruz
                 _recordedResults.Add(result);
                 dgvTopluSonuclar.Rows.Add(result.ImageFileName, result.PredictedLabel, result.FormattedTopConfidence);
 

@@ -46,6 +46,18 @@ namespace YMH219_ImageClassifier
         }
 
         /// <summary>
+        /// Yeni model eğitimi veya dosya değişimi öncesinde mevcut modeli bellekten ve dosya kilidinden serbest bırakır.
+        /// </summary>
+        public void UnloadModel()
+        {
+            _predictionEngine?.Dispose();
+            _predictionEngine = null;
+            _trainedModel = null;
+            _categoryLabels = Array.Empty<string>();
+            LoadedModelPath = string.Empty;
+        }
+
+        /// <summary>
         /// Modelin çıkış şemasından kategori isimlerini sırasıyla alır.
         /// </summary>
         private void ExtractCategoryLabels()
